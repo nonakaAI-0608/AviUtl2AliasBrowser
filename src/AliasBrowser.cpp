@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -40,7 +41,7 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #define PLUGIN_NAME L"エイリアスブラウザ"
-#define PLUGIN_VERSION L"1.0.0"
+#define PLUGIN_VERSION L"1.0.1"
 #define WINDOW_CLASS L"AliasBrowserWindow_aux2"
 
 //----------------------------------------------------------------------------------
@@ -644,7 +645,7 @@ static void ProcDropEffect(void* param, EDIT_SECTION* edit) {
 	auto& ctx = dc->apply;
 	int layer = 0, frame = 0;
 	if (edit->pos_to_layer_frame(dc->pt.x, dc->pt.y, &layer, &frame)) {
-		ctx.message = L".effect はタイムラインではなく設定ダイアログにドロップしてください";
+		ctx.message = L"タイムラインではなく設定ダイアログにドロップしてください";
 		return;
 	}
 	OBJECT_HANDLE target = edit->get_focus_object();
@@ -663,6 +664,35 @@ static void ProcDropEffect(void* param, EDIT_SECTION* edit) {
 	}
 }
 
+// エフェクト名 → 種別 (EDIT_HANDLE::EFFECT_TYPE_XXXX)
+static std::map<std::wstring, int> g_effectTypes;
+static void EnsureEffectTypes() {
+	if (!g_effectTypes.empty() || !g_edit || !g_edit->enum_effect_name) return;
+	g_edit->enum_effect_name(&g_effectTypes, [](void* p, LPCWSTR name, int type, int) {
+		if (name) (*(std::map<std::wstring, int>*)p)[name] = type;
+	});
+}
+
+// 単一オブジェクトの .object からフィルタ効果だけを取り出す
+// (先頭のメディア入力や標準描画などの出力は除く)
+static std::vector<EffectSection> ExtractObjectFilters(const std::string& utf8) {
+	EnsureEffectTypes();
+	std::vector<EffectSection> all = ParseEffectFile(utf8);
+	std::vector<EffectSection> out;
+	for (size_t i = 0; i < all.size(); i++) {
+		auto it = g_effectTypes.find(all[i].name);
+		if (it != g_effectTypes.end()) {
+			if (it->second != EDIT_HANDLE::EFFECT_TYPE_FILTER) continue;
+		} else if (i == 0) {
+			continue;	// 種別不明でも先頭はメディア入力とみなす
+		} else if (all[i].name == L"標準描画" || all[i].name == L"拡張描画" || all[i].name == L"パーティクル出力" || all[i].name == L"音声再生") {
+			continue;	// 種別一覧が取れない場合の保険 (標準の出力)
+		}
+		out.push_back(std::move(all[i]));
+	}
+	return out;
+}
+
 static void DropEffectAt(Node* n, POINT screen) {
 	DropContext dc;
 	dc.apply.node = n;
@@ -671,6 +701,17 @@ static void DropEffectAt(Node* n, POINT screen) {
 	if (!LoadForApply(dc.apply)) {
 		SetStatus(dc.apply.message, 2);
 		return;
+	}
+	if (n->kind == Kind::Object) {
+		if (n->objectCount > 1) {
+			SetStatus(L"複数オブジェクトのエイリアスは設定ダイアログに追加できません", 2);
+			return;
+		}
+		dc.apply.effects = ExtractObjectFilters(dc.apply.utf8);
+		if (dc.apply.effects.empty()) {
+			SetStatus(L"このエイリアスには追加できるフィルタ効果がありません", 2);
+			return;
+		}
 	}
 	if (!g_edit->call_edit_section_param(&dc, ProcDropEffect)) {
 		SetStatus(L"今は編集できません (再生中・出力中など)", 2);
@@ -745,21 +786,75 @@ static void EndEffectDrag(bool drop) {
 //----------------------------------------------------------------------------------
 //	ドラッグ (シェルのデータオブジェクトを使う → AviUtl2 側は通常のファイルドロップとして受け取る)
 //----------------------------------------------------------------------------------
+// .object のドラッグ用ドロップソース
+// AviUtl2 が受け付けない場所 (設定ダイアログ) で離した場合に、プラグイン側でフィルタを追加する
+struct ObjectDropSource : IDropSource {
+	LONG ref = 1;
+	bool released = false;
+	bool canFilterDrop = false;	// 単一オブジェクトなので設定ダイアログへのフィルタ追加ができる
+	POINT last = { LONG_MIN, LONG_MIN };
+	bool lastOk = false;
+	STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+		if (riid == IID_IUnknown || riid == IID_IDropSource) {
+			*ppv = static_cast<IDropSource*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref); }
+	STDMETHODIMP_(ULONG) Release() override { return InterlockedDecrement(&ref); }	// スタック上で使う
+	STDMETHODIMP QueryContinueDrag(BOOL escape, DWORD keys) override {
+		if (escape || (keys & MK_RBUTTON)) return DRAGDROP_S_CANCEL;
+		if (!(keys & MK_LBUTTON)) {
+			released = true;
+			return DRAGDROP_S_DROP;
+		}
+		return S_OK;
+	}
+	STDMETHODIMP GiveFeedback(DWORD effect) override {
+		if (effect == DROPEFFECT_NONE && canFilterDrop) {
+			POINT pt;
+			GetCursorPos(&pt);
+			if (pt.x != last.x || pt.y != last.y) {
+				last = pt;
+				lastOk = CanDropEffectAt(pt);
+			}
+			if (lastOk) {
+				SetCursor(LoadCursor(nullptr, IDC_HAND));
+				return S_OK;
+			}
+		}
+		return DRAGDROP_S_USEDEFAULTCURSORS;
+	}
+};
+
 static void BeginDragNode(Node* n) {
 	if (!n || n->kind == Kind::Folder) return;
 	HRESULT hrInit = OleInitialize(nullptr);
 	if (FAILED(hrInit)) return;
+	ObjectDropSource src;
+	src.canFilterDrop = n->kind == Kind::Object && n->objectCount <= 1;
+	DWORD effect = DROPEFFECT_NONE;
+	bool started = false;
 	IShellItem* item = nullptr;
 	if (SUCCEEDED(SHCreateItemFromParsingName(n->path.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
 		IDataObject* data = nullptr;
 		if (SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)))) {
-			DWORD effect = 0;
-			SHDoDragDrop(g_hwnd, data, nullptr, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
+			started = true;
+			SHDoDragDrop(g_hwnd, data, &src, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
 			data->Release();
 		}
 		item->Release();
 	}
 	OleUninitialize();
+	// AviUtl2 が受け取らなかった場所で離した → 設定ダイアログならフィルタを追加
+	if (started && src.released && effect == DROPEFFECT_NONE && n->kind == Kind::Object) {
+		POINT pt;
+		GetCursorPos(&pt);
+		if (IsHostPanelAt(pt)) DropEffectAt(n, pt);
+	}
 }
 
 //----------------------------------------------------------------------------------
